@@ -33,6 +33,9 @@ pub struct Workspace {
     pub carried: Vec<String>,
     #[serde(default)]
     pub error: Option<String>,
+    /// A Cargo build directory outside the worktree that seeding created, so `rm` deletes it.
+    #[serde(default)]
+    pub cargo_build_dir: Option<PathBuf>,
 }
 
 impl Workspace {
@@ -45,6 +48,7 @@ impl Workspace {
             origin,
             carried: Vec::new(),
             error: None,
+            cargo_build_dir: None,
         }
     }
 }

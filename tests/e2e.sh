@@ -3,11 +3,12 @@
 #
 #   tests/e2e.sh <work-dir>
 #
-# Builds sample npm, pnpm, bun and uv repos inside <work-dir>, then exercises
-# `copytree new`, `list`, `rm`, hook mode and rollback. Run it once with a
-# work dir on a copy-on-write volume (APFS, btrfs, XFS reflink=1) and once on
-# one without (ext4) to cover both clone paths. Needs network the first time
-# so npm, pnpm, bun and uv can fill their caches.
+# Builds sample npm, pnpm, bun, uv and cargo repos inside <work-dir>, then
+# exercises `copytree new`, `list`, `rm`, hook mode and rollback. Run it once
+# with a work dir on a copy-on-write volume (APFS, btrfs, XFS reflink=1) and
+# once on one without (ext4) to cover both clone paths. Needs network the first
+# time so npm, pnpm, bun and uv can fill their caches. Cargo 1.91+ for
+# `build.build-dir`.
 set -euo pipefail
 
 ROOT="$(cd "$1" && pwd)/ct-e2e-$$"
@@ -127,5 +128,73 @@ echo 'WHO = "workspace"' > "$P/src/uvapp/__init__.py"
   && pass "workspace venv imports the workspace's own source" || fail "venv points at main"
 "$P/.venv/bin/python" -c 'import six' && pass "uv deps installed"
 ct rm u1 --force --wait >/dev/null && pass "rm uv workspace"
+
+echo "== cargo repo (external build-dir is cloned per workspace)"
+build_dir() { (cd "$1" && cargo metadata -q --format-version 1 --no-deps --offline \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["build_directory"])'); }
+export CARGO_BUILD_BUILD_DIR="$ROOT/cargo-build/{workspace-path-hash}"
+init_repo "$ROOT/cargo-app"
+printf 'target/\n' >> .gitignore
+cargo init -q --vcs none --name cargoapp
+cargo build -q
+git add -A && git commit -qm init
+MAIN_BUILD=$(build_dir .)
+P=$(ct new c1 --print-path)
+WS_BUILD=$(build_dir "$P")
+[ "$WS_BUILD" != "$MAIN_BUILD" ] && [ -d "$WS_BUILD/debug/.fingerprint" ] \
+  && pass "main's build-dir cloned to the workspace's own" || fail "build-dir not seeded"
+(cd "$P" && cargo build -q) && pass "workspace builds"
+ct rm c1 --wait -D >/dev/null
+[ ! -e "$WS_BUILD" ] && pass "rm deletes the workspace's build-dir" || fail "build-dir left behind"
+[ -d "$MAIN_BUILD/debug/.fingerprint" ] && pass "main's build-dir kept" || fail "main's build-dir deleted"
+mkdir -p "$WS_BUILD" && echo keep > "$WS_BUILD/marker"
+P=$(ct new c1 --print-path)
+[ "$(build_dir "$P")" = "$WS_BUILD" ] || fail "same path should resolve to the same build-dir"
+ct rm c1 --wait >/dev/null
+[ "$(cat "$WS_BUILD/marker" 2>/dev/null)" = keep ] \
+  && pass "rm keeps a build-dir that existed before new" || fail "rm deleted a pre-existing build-dir"
+P=$(ct new c3 --print-path)
+C3_BUILD=$(build_dir "$P")
+git worktree add -q -b other-c3 "$ROOT/elsewhere/c3" 2>/dev/null
+ct rm "$ROOT/elsewhere/c3" --wait >/dev/null
+[ -d "$C3_BUILD/debug/.fingerprint" ] && ct list | grep -q 'c3 .*ready' \
+  && pass "rm of an unmanaged namesake keeps the workspace's build-dir and record" \
+  || fail "rm of an unmanaged namesake took c3's build-dir or record"
+ct rm c3 --wait -D >/dev/null
+[ ! -e "$C3_BUILD" ] && pass "rm deletes it once c3 itself goes" || fail "c3's build-dir left behind"
+perl -pi -e 's/Hello, world!/v2/' src/main.rs
+git commit -qam v2 && cargo build -q
+P=$(ct new old --base HEAD~1 --print-path)
+[ "$(cd "$P" && cargo run -q)" = "Hello, world!" ] \
+  && pass "a workspace at an older commit runs its own code" || fail "workspace ran main's newer code"
+ct rm old --wait -D >/dev/null
+find "$MAIN_BUILD/debug/.fingerprint" -exec touch -t 203001010000 {} +
+J=$("$BIN" -q new c4 --json)
+P=$(echo "$J" | python3 -c 'import json,sys; print(json.load(sys.stdin)["workspace"]["path"])')
+echo "$J" | grep -q '"detail": "main built after this checkout' || fail "fresh fingerprints cloned"
+[ ! -e "$(build_dir "$P")" ] && pass "fingerprints newer than the checkout are not cloned" || fail "build-dir created"
+ct rm c4 --wait -D >/dev/null
+export CARGO_BUILD_BUILD_DIR="$ROOT/cargo-shared"
+cargo build -q
+ct new c2 >/dev/null
+ct rm c2 --wait -D >/dev/null
+[ -d "$ROOT/cargo-shared/debug/.fingerprint" ] && pass "rm keeps a build-dir main shares" || fail "shared build-dir deleted"
+unset CARGO_BUILD_BUILD_DIR
+
+# Main and the pool resolve differently, so pool siblings share one build-dir
+# that is not main's. The first to seed it records it; rm must still keep it.
+mkdir -p .cargo "$ROOT/.copytree/cargo-app/.cargo"
+printf '[build]\nbuild-dir = "%s/cargo-build/{workspace-path-hash}"\n' "$ROOT" > .cargo/config.toml
+printf '[build]\nbuild-dir = "%s/pool-shared"\n' "$ROOT" > "$ROOT/.copytree/cargo-app/.cargo/config.toml"
+echo .cargo/ >> .git/info/exclude
+[ "$(build_dir .)" = "$MAIN_BUILD" ] || fail "main should keep its build-dir"
+rm -rf "$MAIN_BUILD" && cargo build -q
+P5=$(ct new c5 --print-path); P6=$(ct new c6 --print-path)
+[ "$(build_dir "$P5")" = "$ROOT/pool-shared" ] && [ "$(build_dir "$P6")" = "$ROOT/pool-shared" ] \
+  && [ -d "$ROOT/pool-shared/debug/.fingerprint" ] || fail "pool siblings should share a seeded build-dir"
+ct rm c5 --wait -D >/dev/null
+[ -d "$ROOT/pool-shared/debug/.fingerprint" ] \
+  && pass "rm keeps a build-dir another worktree resolves to" || fail "shared build-dir deleted"
+ct rm c6 --wait -D >/dev/null
 
 echo "all e2e checks passed"

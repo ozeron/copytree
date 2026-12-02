@@ -1,4 +1,5 @@
-//! Copy-on-write cloning with a plain-copy fallback.
+//! Copy-on-write cloning with a plain-copy fallback, and the renames that
+//! publish a clone or move a tree aside for deletion.
 //!
 //! macOS APFS clones whole directories with `clonefile(2)`. Linux btrfs and
 //! XFS, and Windows ReFS, clone file by file through `reflink-copy`. Other
@@ -86,6 +87,88 @@ pub fn clone_path(src: &Path, dst: &Path, backend: Backend) -> Result<()> {
         fs::set_permissions(&dir, mode)?;
     }
     Ok(())
+}
+
+/// Clones `src` to `dst` through a temporary sibling. `check` runs on the
+/// finished clone, which is only then renamed into place, so nothing that was
+/// at `dst` or appeared there meanwhile is touched. `Err` says why not.
+pub fn clone_new(
+    src: &Path,
+    dst: &Path,
+    backend: Backend,
+    check: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let tmp = sibling(dst, "tmp");
+    remove(&tmp);
+    let done = clone_path(src, &tmp, backend)
+        .map_err(|e| format!("{e:#}"))
+        .and_then(|()| check())
+        .and_then(|()| {
+            rename_new(&tmp, dst).map_err(|e| match e.kind() {
+                std::io::ErrorKind::AlreadyExists => {
+                    format!("{} appeared during the clone", dst.display())
+                }
+                _ => e.to_string(),
+            })
+        });
+    if done.is_err() {
+        remove(&tmp);
+    }
+    done
+}
+
+/// Renames `from` to `to`, failing with `AlreadyExists` rather than replacing
+/// a `to` that appeared meanwhile. Outside macOS the check is not atomic.
+fn rename_new(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    return macos::rename_excl(from, to);
+    #[cfg(not(target_os = "macos"))]
+    {
+        if to.symlink_metadata().is_ok() {
+            return Err(std::io::ErrorKind::AlreadyExists.into());
+        }
+        fs::rename(from, to)
+    }
+}
+
+/// Renames `path` to a hidden sibling and deletes that, in the background
+/// unless `wait`. `Err` when the rename fails; deletion errors are ignored.
+pub fn delete_aside(path: &Path, wait: bool) -> std::io::Result<()> {
+    let trash = sibling(path, "trash");
+    fs::rename(path, &trash)?;
+    #[cfg(unix)]
+    if !wait {
+        use std::process::{Command, Stdio};
+        let spawned = Command::new("rm")
+            .arg("-rf")
+            .arg(&trash)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        if spawned.is_ok() {
+            return Ok(());
+        }
+    }
+    let _ = wait;
+    remove(&trash);
+    Ok(())
+}
+
+/// `.<name>.copytree-<tag>-<pid>` next to `path`.
+fn sibling(path: &Path, tag: &str) -> PathBuf {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    path.with_file_name(format!(".{name}.copytree-{tag}-{}", std::process::id()))
+}
+
+fn remove(path: &Path) {
+    let _ = fs::remove_dir_all(path);
+    let _ = fs::remove_file(path);
+}
+
+/// Whether `a` and `b` are the same path, directly or once resolved.
+pub fn same_path(a: &Path, b: &Path) -> bool {
+    a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
 }
 
 /// The half-built copy `copy_skeleton` leaves behind: the regular files still
@@ -206,12 +289,48 @@ mod macos {
             _ => Err(io::Error::last_os_error()),
         }
     }
+
+    pub fn rename_excl(from: &Path, to: &Path) -> io::Result<()> {
+        let from = CString::new(from.as_os_str().as_bytes())?;
+        let to = CString::new(to.as_os_str().as_bytes())?;
+        match unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) } {
+            0 => Ok(()),
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn clone_new_never_replaces_what_appears_at_the_destination() {
+        let d = crate::test_dir("clone-new");
+        fs::create_dir_all(d.join("src/a")).unwrap();
+        let dst = d.join("dst");
+        let why = clone_new(&d.join("src"), &dst, Backend::Copy, || {
+            fs::create_dir(&dst).unwrap();
+            fs::write(dst.join("theirs"), "").unwrap();
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(why.contains("appeared during the clone"), "{why}");
+        assert!(dst.join("theirs").exists() && !dst.join("a").exists());
+
+        let check = || Err("recheck failed".to_string());
+        let why = clone_new(&d.join("src"), &d.join("dst2"), Backend::Copy, check);
+        assert_eq!(why.unwrap_err(), "recheck failed");
+        let mut left: Vec<_> = fs::read_dir(&d)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["dst", "src"], "no temporary clone left behind");
+        fs::remove_dir_all(&d).unwrap();
+    }
 
     #[test]
     fn copies_tree_keeping_mtime_mode_and_symlinks() {

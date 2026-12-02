@@ -1,10 +1,11 @@
 //! Seeding ignored build caches and carrying small config files from main.
 
+use crate::cargo;
 use crate::clone::{self, Backend};
 use crate::git;
 use anyhow::Result;
 use serde::Serialize;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 #[derive(Debug, Clone, Serialize)]
@@ -84,8 +85,7 @@ pub fn resolve_targets(main: &Path, patterns: &[String], ignored: &[String]) -> 
     kept
 }
 
-/// Clones each target from main into the workspace. Without copy-on-write, a
-/// target bigger than `copy_limit` bytes is skipped. A failed cache never
+/// Clones each target from main into the workspace. A failed cache never
 /// fails the workspace.
 pub fn seed(
     main: &Path,
@@ -99,49 +99,94 @@ pub fn seed(
         .iter()
         .map(|rel| {
             let started = Instant::now();
-            let (action, detail) = seed_one(&main.join(rel), &ws.join(rel), backend, copy_limit);
-            log(&format!(
-                "seed: {action} {rel}{}",
-                if detail.is_empty() {
-                    String::new()
-                } else {
-                    format!(" ({detail})")
-                }
-            ));
-            SeedReport {
-                path: rel.clone(),
-                action,
-                detail,
-                millis: started.elapsed().as_millis(),
-            }
+            let outcome = clone_target(&main.join(rel), &ws.join(rel), ws, backend, copy_limit);
+            report("", rel.clone(), outcome, started, log)
         })
         .collect()
 }
 
-fn seed_one(src: &Path, dst: &Path, backend: Backend, copy_limit: u64) -> (&'static str, String) {
+/// Clones main's external Cargo build directory to the one the workspace
+/// resolves to (see [`cargo`]). `None` when there is nothing to seed;
+/// otherwise the report, and the directory when this clone created it.
+pub fn cargo_build_dir(
+    main: &Path,
+    ws: &Path,
+    copy_limit: u64,
+    log: &mut dyn FnMut(&str),
+) -> Option<(SeedReport, Option<PathBuf>)> {
+    let started = Instant::now();
+    let [from, to]: [Option<PathBuf>; 2] =
+        cargo::external_build_dirs(&[main, ws]).try_into().ok()?;
+    let (from, to) = (from?, to?);
+    if from == to {
+        return None;
+    }
+    let outcome = if from.is_dir() {
+        let parent = |p: &Path| p.parent().unwrap_or(p).to_path_buf();
+        let backend = clone::probe(&parent(&from), &parent(&to));
+        clone_target(&from, &to, ws, backend, copy_limit)
+    } else {
+        Err("main has no build yet".into())
+    };
+    let created = outcome.is_ok().then(|| to.clone());
+    let path = to.display().to_string();
+    Some((
+        report("cargo build-dir ", path, outcome, started, log),
+        created,
+    ))
+}
+
+/// Clones `src` to `dst` for the workspace at `ws` and returns the action, or
+/// why not: `dst` already exists, it is too big to copy without copy-on-write,
+/// or it is Cargo output that a build holds or that is newer than the checkout.
+fn clone_target(
+    src: &Path,
+    dst: &Path,
+    ws: &Path,
+    backend: Backend,
+    copy_limit: u64,
+) -> Result<&'static str, String> {
     if dst.symlink_metadata().is_ok() {
-        return ("skipped", "already in the workspace".into());
+        return Err("already in the workspace".into());
     }
     if !backend.is_cow() {
         let size = clone::tree_size(src);
         if size > copy_limit {
-            return (
-                "skipped",
-                format!(
-                    "{} MiB is over the copy limit without copy-on-write",
-                    size >> 20
-                ),
-            );
+            return Err(format!(
+                "{} MiB is over the copy limit without copy-on-write",
+                size >> 20
+            ));
         }
     }
-    match clone::clone_path(src, dst, backend) {
-        Ok(()) if backend.is_cow() => ("cloned", String::new()),
-        Ok(()) => ("copied", String::new()),
-        Err(e) => {
-            let _ = std::fs::remove_dir_all(dst);
-            let _ = std::fs::remove_file(dst);
-            ("skipped", format!("{e:#}"))
+    let hold = cargo::Hold::take(src, ws)?;
+    clone::clone_new(src, dst, backend, || hold.check())?;
+    Ok(if backend.is_cow() { "cloned" } else { "copied" })
+}
+
+fn report(
+    kind: &str,
+    path: String,
+    outcome: Result<&'static str, String>,
+    started: Instant,
+    log: &mut dyn FnMut(&str),
+) -> SeedReport {
+    let (action, detail) = match outcome {
+        Ok(action) => (action, String::new()),
+        Err(why) => ("skipped", why),
+    };
+    log(&format!(
+        "seed: {action} {kind}{path}{}",
+        if detail.is_empty() {
+            String::new()
+        } else {
+            format!(" ({detail})")
         }
+    ));
+    SeedReport {
+        path,
+        action,
+        detail,
+        millis: started.elapsed().as_millis(),
     }
 }
 

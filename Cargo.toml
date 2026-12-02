@@ -3,7 +3,7 @@ name = "copytree"
 version = "0.1.0"
 edition = "2024"
 description = "Fast git worktrees for parallel coding agents: warm deps, copy-on-write caches, carried config"
-rust-version = "1.85"
+rust-version = "1.91"
 
 [lib]
 name = "copytree"
