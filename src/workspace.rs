@@ -1,6 +1,7 @@
 //! The workspace lifecycle: `new`, `prepare` (shared with hook mode), `list`, `find` and `rm`.
 
-use crate::clone;
+use crate::cargo;
+use crate::clone::{self, same_path};
 use crate::config::Config;
 use crate::deps::{self, DepReport};
 use crate::git::{self, Repo};
@@ -234,6 +235,8 @@ fn roll_back(repo: &Repo, ws: &Workspace, created_branch: Option<&str>) {
     if let Some(branch) = created_branch {
         let _ = git::run(&repo.main, &["branch", "-D", branch]);
     }
+    let record = record_at(repo, &ws.name, &ws.path);
+    remove_build_dir(repo, record.as_ref(), true, &mut |_| {});
     state::remove(repo, &ws.name);
 }
 
@@ -309,14 +312,15 @@ fn run_steps(
     if !opts.no_seed {
         let started = Instant::now();
         let targets = seed::resolve_targets(main, &cfg.seed_patterns(), &git::ignored_roots(main)?);
-        seed_reports = seed::seed(
-            main,
-            &ws.path,
-            &targets,
-            backend,
-            cfg.seed.copy_limit_mib.saturating_mul(1 << 20),
-            log,
-        );
+        let copy_limit = cfg.seed.copy_limit_mib.saturating_mul(1 << 20);
+        seed_reports = seed::seed(main, &ws.path, &targets, backend, copy_limit, log);
+        if let Some((report, created)) = seed::cargo_build_dir(main, &ws.path, copy_limit, log) {
+            if created.is_some() {
+                ws.cargo_build_dir = created;
+                state::save(repo, ws)?;
+            }
+            seed_reports.push(report);
+        }
         step("seed", started);
     }
 
@@ -346,10 +350,6 @@ pub struct ListEntry {
     pub origin: Option<Origin>,
     pub created_at: Option<u64>,
     pub locked: bool,
-}
-
-fn same_path(a: &Path, b: &Path) -> bool {
-    a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
 }
 
 fn dir_name(path: &Path) -> String {
@@ -426,6 +426,7 @@ pub struct Removed {
 /// record of it, and deletes the files in the background.
 pub fn rm(repo: &Repo, name: &str, opts: &RmOptions, log: &mut dyn FnMut(&str)) -> Result<Removed> {
     let (name, path) = find(repo, name)?;
+    let record = record_at(repo, &name, &path);
     let worktree = git::list_worktrees(&repo.main)?
         .into_iter()
         .find(|w| same_path(&w.path, &path));
@@ -452,26 +453,24 @@ pub fn rm(repo: &Repo, name: &str, opts: &RmOptions, log: &mut dyn FnMut(&str)) 
         }
         git::run(&repo.main, &["worktree", "unlock", &path_arg])?;
     }
-    let trash = path.with_file_name(format!(".{name}.copytree-trash-{}", std::process::id()));
-    if path.exists() && std::fs::rename(&path, &trash).is_err() {
+    if path.exists() && clone::delete_aside(&path, opts.wait).is_err() {
         git::run(&repo.main, &["worktree", "remove", "--force", &path_arg])?;
     }
     git::run(&repo.main, &["worktree", "prune"])?;
-    if trash.exists() {
-        delete_in_background(&trash, opts.wait);
-    }
+    remove_build_dir(repo, record.as_ref(), opts.wait, log);
     // The record goes first, so a branch that refuses deletion leaves no
     // half-removed workspace behind.
-    state::remove(repo, &name);
+    if record.is_some() {
+        state::remove(repo, &name);
+    }
     if let Some(branch) = worktree
         .and_then(|w| w.branch)
         .filter(|_| opts.delete_branch)
+        && let Err(e) = git::run(&repo.main, &["branch", "-D", &branch])
     {
-        if let Err(e) = git::run(&repo.main, &["branch", "-D", &branch]) {
-            log(&format!(
-                "warning: could not delete branch {branch} ({e:#})"
-            ));
-        }
+        log(&format!(
+            "warning: could not delete branch {branch} ({e:#})"
+        ));
     }
     let (saved_ref, saved_sha) = saved.unzip();
     Ok(Removed {
@@ -480,6 +479,35 @@ pub fn rm(repo: &Repo, name: &str, opts: &RmOptions, log: &mut dyn FnMut(&str)) 
         saved_ref,
         saved_sha,
     })
+}
+
+/// The record of the workspace at `path`. An unmanaged worktree can share a
+/// name with a record of another workspace, which is not its own.
+fn record_at(repo: &Repo, name: &str, path: &Path) -> Option<Workspace> {
+    state::load(repo, name).filter(|r| same_path(&r.path, path))
+}
+
+/// Deletes the Cargo build directory that seeding created for `record`, once
+/// its worktree is gone, unless main or another worktree resolves to it.
+fn remove_build_dir(
+    repo: &Repo,
+    record: Option<&Workspace>,
+    wait: bool,
+    log: &mut dyn FnMut(&str),
+) {
+    let Some(build) = record.and_then(|r| r.cargo_build_dir.as_deref()) else {
+        return;
+    };
+    match git::list_worktrees(&repo.main) {
+        Ok(worktrees) => {
+            let paths: Vec<&Path> = worktrees.iter().map(|w| w.path.as_path()).collect();
+            cargo::remove_build_dir(build, &paths, wait, log);
+        }
+        Err(e) => log(&format!(
+            "keeping cargo build-dir {} ({e:#})",
+            build.display()
+        )),
+    }
 }
 
 fn refuse_untracked(path: &Path, force: bool) -> Result<()> {
@@ -509,25 +537,6 @@ fn save_ref(repo: &Repo, worktree: &Path, ref_name: &str) -> Result<String> {
     Ok(sha)
 }
 
-fn delete_in_background(path: &Path, wait: bool) {
-    #[cfg(unix)]
-    if !wait {
-        use std::process::{Command, Stdio};
-        let spawned = Command::new("rm")
-            .arg("-rf")
-            .arg(path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
-        if spawned.is_ok() {
-            return;
-        }
-    }
-    let _ = wait;
-    let _ = std::fs::remove_dir_all(path);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -542,5 +551,34 @@ mod tests {
         assert!(valid_name("x.lock").is_err());
         assert_eq!(sanitize_name("my tree!"), "my-tree");
         assert_eq!(sanitize_name("..."), "worktree");
+    }
+
+    #[test]
+    fn rm_deletes_only_the_build_dir_recorded_for_that_worktree() {
+        let d = crate::test_dir("ws-build");
+        let build = d.join("shared-build");
+        std::fs::create_dir_all(&build).unwrap();
+        std::fs::create_dir_all(d.join("main")).unwrap();
+        git::run(&d.join("main"), &["init", "-q"]).unwrap();
+        let repo = Repo {
+            main: d.join("main"),
+            common_dir: d.join("main/.git"),
+        };
+        let mut ws = Workspace::new("w".into(), d.join("w"), Origin::New);
+        let rm = |path: &Path| {
+            let record = record_at(&repo, "w", path);
+            remove_build_dir(&repo, record.as_ref(), true, &mut |_| {});
+        };
+        state::save(&repo, &ws).unwrap();
+        rm(&d.join("w"));
+        assert!(build.is_dir(), "a build-dir seeding did not create is kept");
+
+        ws.cargo_build_dir = Some(build.clone());
+        state::save(&repo, &ws).unwrap();
+        rm(&d.join("elsewhere/w"));
+        assert!(build.is_dir(), "another worktree named w does not own it");
+        rm(&d.join("w"));
+        assert!(!build.exists());
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }
